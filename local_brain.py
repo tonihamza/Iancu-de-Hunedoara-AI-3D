@@ -1,149 +1,138 @@
 import os
-# === FIX PENTRU PYTORCH 2.6 (Securitate modele) ===
-os.environ["TORCH_LOAD_WEIGHTS_ONLY"] = "0"
-# =================================================
-import json
-import re
 import requests
 import torch
-import asyncio
-import websockets
 import sounddevice as sd
 import soundfile as sf
+import re
+import numpy as np
+import time
+import threading
 from faster_whisper import WhisperModel
-from TTS.api import TTS
+from pythonosc import udp_client
+from openai import OpenAI
 
-# ==========================================
-# 1. CONFIGURARE MODELE LOCALE
-# ==========================================
-print("[INIT] Se încarcă Whisper (Urechile - STT)...")
+# === CONFIGURARE CHEI API (API KEYS) ===
+OPENAI_API_KEY = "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"
+ELEVENLABS_API_KEY = "sk_10463e75f46d9e6934dcb9b5f70c5353aeb0964a43b455c9"
+VOICE_ID = "BU11nS65VSkqf9BFavHu"
+
+# === CONFIGURARE CĂI & MODELE ===
+BASE_OUTPUT_DIR = r"C:\Users\AgentAI"
+LLM_MODEL = "gpt-4o-mini"
+
+print("[INIT] Se încarcă Whisper pentru recunoaștere vocală...")
 whisper_model = WhisperModel("small", device="cuda" if torch.cuda.is_available() else "cpu", compute_type="int8")
 
-print("[INIT] Se încarcă Coqui XTTS-v2 (Vocea - TTS)...")
-tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to("cuda" if torch.cuda.is_available() else "cpu")
+# Inițializare clienți
+openai_client = OpenAI(api_key=OPENAI_API_KEY)
+osc_client = udp_client.SimpleUDPClient("127.0.0.1", 9000)
 
-# Setări Ollama
-OLLAMA_ENDPOINT = "http://localhost:11434/api/generate"
-MODEL_LLM = "qwen3:8b" # Modelul tău activ
-
-IANCU_SYSTEM_PROMPT = """
-Sunt Iancu de Hunedoara (Ioan de Hunedoara), Voievod al Transilvaniei și Guvernator al Regatului Ungariei.
-Răspund scurt (maximum 2-3 propoziții), în limba română, cu o atitudine aspră, demnă, solemnă și autoritară, ca un general veteran.
-Sunt în anul 1456. Nu știu nimic despre tehnologia modernă.
-"""
-
-# Stocăm conexiunea cu Unreal Engine
-connected_clients = set()
 def clean_text(text):
-    # Elimină ghilimelele, parantezele și alte caractere care încurcă TTS-ul
-    text = re.sub(r'["\'\(\)\[\]]', '', text)
-    # Elimină punctuația excesivă
+    text = re.sub(r'["\'\(\)\[\]*]', '', text)
     text = re.sub(r'\.{2,}', '.', text)
-    # Asigură-te că textul nu e gol
     return text.strip()
-# ==========================================
-# 2. SERVERUL WEBSOCKET (Comunicarea cu Unreal)
-# ==========================================
-async def ws_handler(websocket, path):
-    connected_clients.add(websocket)
-    print("\n[INFO] 🟢 Unreal Engine S-A CONECTAT la Creierul AI!")
-    try:
-        async for message in websocket:
-            pass # Păstrăm conexiunea deschisă
-    except websockets.exceptions.ConnectionClosed:
-        pass
-    finally:
-        connected_clients.remove(websocket)
-        print("\n[INFO] 🔴 Unreal Engine s-a deconectat.")
 
-# ==========================================
-# 3. FUNCȚIA DE ÎNREGISTRARE MICROFON
-# ==========================================
-def record_audio(duration=6, fs=48000, filename="temp_user_input.wav"):
-    print(f"\n🎙️  ÎNREGISTRARE PORNITĂ! Vorbește acum... (ai {duration} secunde)")
+def generate_speech_elevenlabs(text, output_path):
+    print("🗣️  ElevenLabs generează vocea...")
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE_ID}?output_format=pcm_24000"
+    headers = {
+        "Accept": "audio/pcm",
+        "Content-Type": "application/json",
+        "xi-api-key": ELEVENLABS_API_KEY
+    }
+    data = {
+        "text": text,
+        "model_id": "eleven_multilingual_v2",
+        "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "style": 0.0, "use_speaker_boost": True}
+    }
+    
     try:
-        # Folosim device=39 (Jabra), fs=48000
-        myrecording = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype='int16', device=39)
-        sd.wait()
-        print("🛑 Înregistrare oprită. Procesez...")
-        sf.write(filename, myrecording, fs)
+        response = requests.post(url, json=data, headers=headers)
+        if response.status_code == 200:
+            audio_data = np.frombuffer(response.content, dtype=np.int16)
+            sf.write(output_path, audio_data, 24000)
+            print(f"✅ Voce WAV generată cu succes la: {output_path}")
+            return True
+        else:
+            print(f"❌ Eroare ElevenLabs: {response.status_code} - {response.text}")
+            return False
     except Exception as e:
-        print(f"❌ Eroare la înregistrare: {e}")
-        print("Încearcă să schimbi numărul device-ului din 39 în 17 sau să schimbi fs la 16000.")
+        print(f"❌ Eroare la conectarea cu ElevenLabs: {e}")
+        return False
 
-# ==========================================
-# 4. BUCLA PRINCIPALĂ DE GÂNDIRE
-# ==========================================
-async def main_loop():
-    # Pornim serverul în fundal
-    server = await websockets.serve(ws_handler, "127.0.0.1", 8000)
-    print("\n[START] Sistemul este online. Aștept conectarea din Unreal Engine...")
+def play_audio_on_device(data, fs, device_id):
+    """Funcție helper pentru a reda sunet pe un dispozitiv specificat."""
+    try:
+        sd.play(data, fs, device=device_id)
+        sd.wait()
+    except Exception as e:
+        print(f"⚠️ Nu am putut reda pe dispozitivul {device_id}. Eroare: {e}")
+
+# === BUCLA PRINCIPALĂ ===
+def main_loop():
+    print("\n[START] Sistem online (GPT-4o-mini + ElevenLabs). Comunicare OSC pornită spre Unreal Engine...")
+    
+    # ID-urile extrase corect pentru a evita eroarea de Sample Rate (-9997)
+    MIC_ID = 48        # Microfon Jabra (WASAPI)
+    CABLE_ID = 26      # CABLE Input (DirectSound) -> Trimite spre Unreal
+    SPEAKER_ID = 34    # Boxa Jabra (DirectSound) -> Auzi tu
     
     while True:
-        # Așteaptă input de la tine
-        await asyncio.to_thread(input, "\n[COMANDĂ] Apasă tasta ENTER aici ca să-i vorbești lui Iancu...")
+        input("\n[ENTER] Apasă Enter ca să vorbești...")
         
-        # 1. Înregistrează vocea
-        temp_input_wav = "temp_user_input.wav"
-        record_audio(duration=6, filename=temp_input_wav)
+        print("🎙️ Înregistrez... Vorbește acum!")
+        myrecording = sd.rec(int(6 * 48000), samplerate=48000, channels=2, dtype='int16', device=MIC_ID)
+        sd.wait()
+        sf.write("temp_input.wav", myrecording, 48000)
         
-        # 2. Ascultă (Whisper)
-        segments, info = whisper_model.transcribe(temp_input_wav, language="ro", beam_size=5)
-        user_text = " ".join([segment.text for segment in segments])
+        segments, _ = whisper_model.transcribe("temp_input.wav", language="ro")
+        user_text = " ".join([s.text for s in segments])
         print(f"👤 Tu ai spus: {user_text}")
         
         if not user_text.strip():
-            print("[!] Nu am auzit nimic clar. Încearcă din nou.")
+            print("Nu am auzit nimic. Încearcă din nou.")
             continue
 
-        # 3. Gândește (Ollama)
-        print(f"🧠 Iancu gândește răspunsul...")
-        full_prompt = f"{IANCU_SYSTEM_PROMPT}\n\nOmul zice: {user_text}\nIancu de Hunedoara:"
-        
-        ollama_payload = {
-            "model": MODEL_LLM,
-            "prompt": full_prompt,
-            "stream": False,
-            "options": {"temperature": 0.6, "num_ctx": 2048}
-        }
-        
-        response = requests.post(OLLAMA_ENDPOINT, json=ollama_payload)
-        response.raise_for_status()
-        iancu_reply_text = response.json().get("response", "").strip()
-        iancu_reply_text = iancu_reply_text.replace('"', '').replace('\n', ' ')
-        print(f"👑 Iancu zice: {iancu_reply_text}")
-
-        # 4. Vorbește (Generare TTS)
-        print("🗣️  Se generează vocea...")
-        referinta_audio = "referinta_voce.mp3"
-        output_audio_path = os.path.abspath("voce_iancu.wav") # Calea completă pe disc
-        
-        if not os.path.exists(referinta_audio):
-            print(f"[EROARE] Lipsește '{referinta_audio}' din folder!")
+        print("🧠 GPT-4o-mini gândește...")
+        try:
+            response = openai_client.chat.completions.create(
+                model=LLM_MODEL,
+                messages=[
+                    {"role": "system", "content": "Ești Iancu de Hunedoara, nobil și strateg militar din Transilvania secolului 15. Răspunde scurt, ferm, autoritar și captivant în limba română. Fără texte lungi sau introduceri."},
+                    {"role": "user", "content": user_text}
+                ],
+                max_tokens=150,
+                temperature=0.7
+            )
+            res = response.choices[0].message.content
+            print(f"👑 Iancu: {res}")
+        except Exception as e:
+            print(f"❌ Eroare OpenAI: {e}")
             continue
-
-        iancu_reply_clean = clean_text(iancu_reply_text)
-        tts.tts_to_file(
-            text=iancu_reply_clean, 
-            speaker_wav=referinta_audio, 
-            language="en", 
-            file_path=output_audio_path
-)
         
-        # 5. Trimite comanda către Unreal Engine
-        if connected_clients:
-            # Creăm un pachet JSON cu calea exactă a fișierului de pe calculatorul tău
-            payload = json.dumps({
-                "action": "PLAY_AUDIO",
-                "file_path": output_audio_path,
-                "text": iancu_reply_text
-            })
+        iancu_reply = clean_text(res)
+        timestamp = int(time.time())
+        output_audio_path = os.path.join(BASE_OUTPUT_DIR, f"voce_iancu_{timestamp}.wav")
+        
+        success = generate_speech_elevenlabs(iancu_reply, output_audio_path)
+        
+        if success:
+            print("🔊 Redau sunetul simultan în Unreal Engine și în boxe...")
+            data, fs = sf.read(output_audio_path)
             
-            for client in connected_clients:
-                await client.send(payload)
-            print("✅ Comandă trimisă către Unreal Engine! (Iancu ar trebui să vorbească acum)")
-        else:
-            print("⚠️ Vocea a fost generată, dar Unreal Engine nu este conectat!")
+            # Creăm două fire de execuție ca să trimitem sunetul în ambele locuri simultan
+            thread_cable = threading.Thread(target=play_audio_on_device, args=(data, fs, CABLE_ID))
+            thread_speaker = threading.Thread(target=play_audio_on_device, args=(data, fs, SPEAKER_ID))
+            
+            thread_cable.start()
+            thread_speaker.start()
+            
+            # Așteptăm să termine ambele "difuzoare" înainte să trecem mai departe
+            thread_cable.join()
+            thread_speaker.join()
+            
+            osc_client.send_message("/play_audio", "vorbeste")
+            print("🚀 Mesaj trimis spre Unreal Engine!")
 
 if __name__ == "__main__":
-    asyncio.run(main_loop())
+    main_loop()
